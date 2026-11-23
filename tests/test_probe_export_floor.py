@@ -64,14 +64,44 @@ def test_no_long_gaps_is_inconclusive():
 
 
 def test_net_watch_lines_are_parsed_and_counted():
-    lines = ["2026-11-19T10:00:00.0\t4321\tRevit\t10.0.0.9\t445\n",
-             "2026-11-19T10:00:00.5\t4321\tRevit\t10.0.0.9\t445\n",
-             "2026-11-19T10:00:00.5\t888\tspoolsv\t10.0.0.7\t135\n",
+    lines = ["2026-11-19T10:00:00.0\t4321\tRevit\t10.0.0.9\t445\n",       # first version
+             "2026-11-19T10:00:00.5\t4321\tRevit\t10.0.0.9\t445\t1000500\n",
+             "2026-11-19T10:00:00.5\t888\tspoolsv\t10.0.0.7\t135\t1000500\n",
+             "2026-11-19T10:00:00.5\tHB\t1000500\t2\n",
              "garbage\n", ""]
-    entries = probe.parse_net_watch(lines)
-    assert len(entries) == 3
+    entries, heartbeats = probe.parse_net_watch(lines)
+    assert len(entries) == 3 and heartbeats == [1000.5]
+    assert entries[0]["epoch_s"] is None and entries[1]["epoch_s"] == 1000.5
     assert probe.summarize_net_watch(entries)[0] == {
         "process": "Revit", "remote": "10.0.0.9", "port": "445", "samples": 2}
+
+
+def _stall(index, t, ms=21000.0):
+    return {"index": index, "t_start": t, "ms": ms, "slow": True}
+
+
+def test_coverage_proves_a_quiet_stall_was_watched():
+    heartbeats = [float(t) for t in range(0, 61)]          # one a second, 0..60 s
+    entries = [{"process": "Revit", "remote": "10.0.0.9", "port": "445", "epoch_s": 45.0}]
+    exports = [_stall(1, 2.0), {"index": 2, "t_start": 24.0, "ms": 300.0, "slow": False},
+               _stall(3, 30.0)]
+    cov = probe.watch_coverage(exports, entries, heartbeats)
+    assert cov["stalls"] == 2 and cov["stalls_watched"] == 2
+    assert cov["per_stall"][0]["syn_sent_during"] == []      # watched AND quiet
+    assert cov["per_stall"][1]["syn_sent_during"] == ["Revit 10.0.0.9:445"]
+    assert cov["stalls_with_syn_sent"] == 1
+
+
+def test_coverage_refuses_a_stall_the_watcher_was_not_running_across():
+    # The watcher died at 10 s (the 2026-11-19 log could not rule this out).
+    heartbeats = [float(t) for t in range(0, 11)]
+    cov = probe.watch_coverage([_stall(1, 2.0), _stall(2, 40.0)], [], heartbeats)
+    assert [s["watched"] for s in cov["per_stall"]] == [False, False]
+    # A gap inside the window over the limit is not watched either.
+    gappy = [0.0, 1.0, 12.0, 30.0]
+    cov = probe.watch_coverage([_stall(1, 2.0)], [], gappy)
+    assert cov["per_stall"][0]["watched"] is False
+    assert cov["per_stall"][0]["max_heartbeat_gap_s"] == 18.0
 
 
 def test_options_accept_a_dict_or_json():

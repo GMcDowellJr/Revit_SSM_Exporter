@@ -36,7 +36,11 @@ Inputs:
                            process, remote address and port) every 0.5 s to
                            net_watch.tsv for the length of the probe. Read
                            only, and stopped at the end. A failure to start
-                           it is recorded and the probe goes on.
+                           it is recorded and the probe goes on. Every pass
+                           also writes a heartbeat line (2026-11-23), so a
+                           quiet log PROVES nothing was in SYN_SENT: the
+                           record's net_watch.coverage says, per stall,
+                           whether the watcher was running across it.
 Output: OUT = the record's path.
 
 THE PROBE CHANGES NOTHING: no transaction is opened. ExportImage writes
@@ -53,7 +57,7 @@ import time
 import traceback
 
 PROBE_NAME = "export_floor"
-PROBE_VERSION = "2026-11-19.1"
+PROBE_VERSION = "2026-11-23.1"
 SCHEMA = "vop.probe.export_floor.v1"
 # Two back-to-back repeats, then gaps either side of the threshold the run
 # showed (~28 s since the last stall ended), then two long ones.
@@ -168,22 +172,76 @@ def verdict(exports, short_gap_s=10.0, long_gap_s=35.0):
     return out
 
 
+HEARTBEAT = "HB"
+# A stall counts as watched when heartbeats bracket it and no two
+# consecutive ones inside it are further apart than this.
+WATCH_MAX_GAP_S = 5.0
+
+
 def parse_net_watch(lines):
-    """PURE. ``[{"t", "pid", "process", "remote", "port"}]`` from the
-    PowerShell log (tab-separated: ISO time, pid, process, address, port)."""
-    out = []
+    """PURE. ``(entries, heartbeats)`` from the PowerShell log.
+
+    SYN_SENT lines: ISO time, pid, process, address, port and (since
+    2026-11-23) epoch ms -> ``{"t", "pid", "process", "remote", "port",
+    "epoch_s"}`` (epoch_s None on a 5-column line from the first version).
+    Heartbeat lines: ISO time, ``HB``, epoch ms, SYN_SENT count -> epoch
+    seconds. Anything else is skipped."""
+    entries, heartbeats = [], []
     for line in lines:
         cells = line.rstrip("\r\n").split("\t")
-        if len(cells) != 5 or not cells[1].strip().isdigit():
+        if len(cells) == 4 and cells[1].strip() == HEARTBEAT:
+            try:
+                heartbeats.append(int(cells[2]) / 1000.0)
+            except ValueError:
+                continue
             continue
-        out.append({"t": cells[0].strip(), "pid": int(cells[1]), "process": cells[2].strip(),
-                    "remote": cells[3].strip(), "port": cells[4].strip()})
-    return out
+        if len(cells) not in (5, 6) or not cells[1].strip().isdigit():
+            continue
+        epoch = None
+        if len(cells) == 6:
+            try:
+                epoch = int(cells[5]) / 1000.0
+            except ValueError:
+                epoch = None
+        entries.append({"t": cells[0].strip(), "pid": int(cells[1]),
+                        "process": cells[2].strip(), "remote": cells[3].strip(),
+                        "port": cells[4].strip(), "epoch_s": epoch})
+    return entries, sorted(heartbeats)
+
+
+def watch_coverage(exports, entries, heartbeats, max_gap_s=WATCH_MAX_GAP_S):
+    """PURE. Per slow export: was the watcher running across it, and what
+    was in SYN_SENT during it. ``exports``: annotated, with ``t_start`` (s)
+    and ``ms``."""
+    stalls = []
+    for ex in exports:
+        if not ex.get("slow"):
+            continue
+        t0, t1 = ex["t_start"], ex["t_start"] + ex["ms"] / 1000.0
+        before = [h for h in heartbeats if h <= t0]
+        after = [h for h in heartbeats if h >= t1]
+        inside = [h for h in heartbeats if t0 < h < t1]
+        points = ([before[-1]] if before else []) + inside + ([after[0]] if after else [])
+        gaps = [b - a for a, b in zip(points, points[1:])]
+        watched = bool(before and after and gaps and max(gaps) <= max_gap_s)
+        syn = sorted(set("{0} {1}:{2}".format(e["process"], e["remote"], e["port"])
+                         for e in entries
+                         if e.get("epoch_s") is not None and t0 <= e["epoch_s"] <= t1))
+        stalls.append({"index": ex.get("index"), "watched": watched,
+                       "max_heartbeat_gap_s": round(max(gaps), 3) if gaps else None,
+                       "syn_sent_during": syn})
+    return {"heartbeats": len(heartbeats),
+            "first": heartbeats[0] if heartbeats else None,
+            "last": heartbeats[-1] if heartbeats else None,
+            "stalls": len(stalls),
+            "stalls_watched": sum(1 for s in stalls if s["watched"]),
+            "stalls_with_syn_sent": sum(1 for s in stalls if s["syn_sent_during"]),
+            "per_stall": stalls}
 
 
 def summarize_net_watch(entries):
     """PURE. Distinct (process, remote, port) seen in SYN_SENT, with how many
-    0.5 s samples each was seen in (about twice the seconds it waited)."""
+    samples each was seen in."""
     counts = {}
     for e in entries:
         key = (e["process"], e["remote"], e["port"])
@@ -194,10 +252,13 @@ def summarize_net_watch(entries):
 
 NET_WATCH_PS = (
     "$p = '{path}'; while ($true) {{ $t = (Get-Date).ToString('o'); "
-    "Get-NetTCPConnection -State SynSent -ErrorAction SilentlyContinue | ForEach-Object {{ "
+    "$e = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); "
+    "$c = @(Get-NetTCPConnection -State SynSent -ErrorAction SilentlyContinue); "
+    "$lines = @($c | ForEach-Object {{ "
     "$n = (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName; "
-    "\"$t`t$($_.OwningProcess)`t$n`t$($_.RemoteAddress)`t$($_.RemotePort)\" }} | "
-    "Out-File -Append -Encoding utf8 $p; Start-Sleep -Milliseconds 500 }}")
+    "\"$t`t$($_.OwningProcess)`t$n`t$($_.RemoteAddress)`t$($_.RemotePort)`t$e\" }}); "
+    "$lines += \"$t`tHB`t$e`t$($c.Count)\"; "
+    "$lines | Out-File -Append -Encoding utf8 $p; Start-Sleep -Milliseconds 500 }}")
 
 
 # ======================================================================
@@ -327,7 +388,10 @@ def run_probe(inputs):
     record["verdict"] = verdict(record["exports"])
     if watch is not None and os.path.isfile(watch[1]):
         with open(watch[1], encoding="utf-8-sig", errors="replace") as handle:
-            record["net_watch"]["syn_sent"] = summarize_net_watch(parse_net_watch(handle))
+            entries, heartbeats = parse_net_watch(handle)
+        record["net_watch"]["syn_sent"] = summarize_net_watch(entries)
+        record["net_watch"]["coverage"] = watch_coverage(record["exports"], entries,
+                                                         heartbeats)
     record["finished_at"] = time.strftime("%Y%m%dT%H%M%S")
     record["finalized"] = True
     json_path = os.path.join(probe_dir, "probe_export_floor_{0}.json".format(stamp))
