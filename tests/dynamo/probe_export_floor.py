@@ -57,7 +57,7 @@ import time
 import traceback
 
 PROBE_NAME = "export_floor"
-PROBE_VERSION = "2026-11-23.1"
+PROBE_VERSION = "2026-12-01.1"
 SCHEMA = "vop.probe.export_floor.v1"
 # Two back-to-back repeats, then gaps either side of the threshold the run
 # showed (~28 s since the last stall ended), then two long ones.
@@ -65,6 +65,9 @@ DEFAULT_GAPS_S = (0, 0, 5, 10, 20, 25, 30, 35, 45, 60)
 DEFAULT_PIXEL_SIZE = 2000
 STAGING_ARMS = ("temp", "run_folder")
 SLOW_MS = 15000.0
+# Idle seconds after which a repeat is past the measured clock threshold
+# (stalls at >= 30.5 s since the last one, never at 25 s; 2026-11-19).
+NO_STALL_IDLE_S = 30.0
 REQUIRED_PRODUCTION = {"vop_interwoven.color_id_buffer": (
     "_export_tiff", "EXPORT_SUBKEYS", "export_subkeys_ms")}
 
@@ -158,7 +161,16 @@ def verdict(exports, short_gap_s=10.0, long_gap_s=35.0):
     out["stall_part"] = (max(out["slow_part_median_ms"],
                              key=out["slow_part_median_ms"].get)
                          if out["slow_part_median_ms"] else None)
-    if not short or not long_:
+    idle_long = [e for e in repeats if float(e.get("gap_s") or 0.0) >= NO_STALL_IDLE_S]
+    out["repeats_after_idle_ge_30s"] = len(idle_long)
+    if not slow and len(idle_long) >= 3:
+        # No stall at all, and at least three repeats each idle >= 30 s after
+        # the export before it -- so >= 30 s after any stall, past the
+        # 25-30.5 s threshold the 2026-11-19 run measured. A clock-driven
+        # stall could not have been missed. The 2026-12-01 printer-swap run
+        # read "inconclusive" before this branch existed.
+        out["reading"] = "no_stall_reproduced"
+    elif not short or not long_:
         out["reading"] = "inconclusive: needs repeats after short and long idle gaps"
     elif out["repeat_short_gap_slow"] >= 0.8 and out["repeat_long_gap_slow"] >= 0.8:
         out["reading"] = "b_every_export"

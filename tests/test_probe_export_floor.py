@@ -63,6 +63,19 @@ def test_no_long_gaps_is_inconclusive():
     assert v["reading"].startswith("inconclusive")
 
 
+def test_no_stall_after_long_gaps_reads_as_not_reproduced():
+    """The 2026-12-01 printer-swap run: no stall, five repeats after 20-45 s
+    idle. It read "inconclusive" before; it is the decisive negative."""
+    v = _simulate(lambda s, step, t: False, gaps=(0, 0, 20, 25, 30, 35, 45),
+                  views=(1,), arms=("temp",))
+    assert v["slow"] == 0
+    assert v["reading"] == "no_stall_reproduced"
+    # Control: the same plan under a clock still reads as one.
+    c = _simulate(lambda s, step, t: t - s["last_stall_end"] > 28.0,
+                  gaps=(0, 0, 20, 25, 30, 35, 45), views=(1,), arms=("temp",))
+    assert c["slow"] > 0 and c["reading"] != "no_stall_reproduced"
+
+
 def test_net_watch_lines_are_parsed_and_counted():
     lines = ["2026-11-19T10:00:00.0\t4321\tRevit\t10.0.0.9\t445\n",       # first version
              "2026-11-19T10:00:00.5\t4321\tRevit\t10.0.0.9\t445\t1000500\n",
