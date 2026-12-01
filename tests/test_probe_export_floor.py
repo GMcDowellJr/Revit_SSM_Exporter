@@ -121,3 +121,21 @@ def test_options_accept_a_dict_or_json():
     assert probe.parse_options('{"staging": "temp"}') == {"staging": "temp"}
     assert probe.parse_options({"a": 1}) == {"a": 1}
     assert probe.parse_ids("1, 2;3") == [1, 2, 3]
+
+
+def test_environment_snapshot_records_a_failed_read_and_goes_on():
+    def boom():
+        raise OSError("no spooler")
+    snap = probe.environment_snapshot({"windows_default_printer": lambda: "Bluebeam PDF",
+                                       "revit_print_driver": boom})
+    assert snap["windows_default_printer"] == "Bluebeam PDF"
+    assert snap["revit_print_driver"] == {"error": "OSError: no spooler"}
+
+
+def test_the_probe_snapshots_its_environment_at_both_ends():
+    src = open(probe.__file__).read()
+    assert "environment_start" in src and "environment_end" in src
+    readers = ("windows_default_printer", "revit_print_driver", "revit_process_started",
+               "network_interfaces_up")
+    for name in readers:
+        assert '"{0}": {0}'.format(name) in src, name

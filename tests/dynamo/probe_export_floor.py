@@ -57,7 +57,7 @@ import time
 import traceback
 
 PROBE_NAME = "export_floor"
-PROBE_VERSION = "2026-12-01.1"
+PROBE_VERSION = "2026-12-01.2"
 SCHEMA = "vop.probe.export_floor.v1"
 # Two back-to-back repeats, then gaps either side of the threshold the run
 # showed (~28 s since the last stall ended), then two long ones.
@@ -181,6 +181,20 @@ def verdict(exports, short_gap_s=10.0, long_gap_s=35.0):
                           else "no_stall_reproduced")
     else:
         out["reading"] = "mixed"
+    return out
+
+
+def environment_snapshot(readers):
+    """PURE over ``readers`` ({name: zero-argument callable}): each one's
+    value, or ``{"error": "<type>: <message>"}`` when it raises. A failed
+    read is recorded and never stops the probe (2026-12-01: two runs 12 days
+    apart disagreed, and nothing recorded what differed between them)."""
+    out = {}
+    for name in sorted(readers):
+        try:
+            out[name] = readers[name]()
+        except Exception as ex:
+            out[name] = {"error": "{0}: {1}".format(type(ex).__name__, ex)}
     return out
 
 
@@ -312,6 +326,43 @@ def _start_net_watch(probe_dir):
     return proc, path
 
 
+def _environment_readers(doc):
+    """What could differ between two probe runs on one machine: the printer
+    ExportImage might consult, when this Revit session began (was the
+    default printer set before it?), and which networks are up (office, VPN,
+    home). Read through .NET, from Dynamo's CPython3."""
+    def windows_default_printer():
+        import clr
+        clr.AddReference("System.Drawing")
+        from System.Drawing.Printing import PrinterSettings
+        return str(PrinterSettings().PrinterName)
+
+    def revit_print_driver():
+        return str(doc.PrintManager.PrinterName)
+
+    def revit_process_started():
+        from System.Diagnostics import Process
+        return str(Process.GetCurrentProcess().StartTime.ToString("o"))
+
+    def network_interfaces_up():
+        from System.Net.NetworkInformation import NetworkInterface, OperationalStatus
+        from System.Net.Sockets import AddressFamily
+        out = []
+        for nic in NetworkInterface.GetAllNetworkInterfaces():
+            if nic.OperationalStatus != OperationalStatus.Up:
+                continue
+            ipv4 = [str(a.Address) for a in nic.GetIPProperties().UnicastAddresses
+                    if a.Address.AddressFamily == AddressFamily.InterNetwork]
+            out.append({"name": str(nic.Name), "description": str(nic.Description),
+                        "type": str(nic.NetworkInterfaceType), "ipv4": ipv4})
+        return out
+
+    return {"windows_default_printer": windows_default_printer,
+            "revit_print_driver": revit_print_driver,
+            "revit_process_started": revit_process_started,
+            "network_interfaces_up": network_interfaces_up}
+
+
 def _export(doc, view, out_path, pixel_size, record_entry):
     from vop_interwoven import color_id_buffer as cib
     attempts = []
@@ -354,7 +405,8 @@ def run_probe(inputs):
               "doc_title": getattr(doc, "Title", None),
               "inputs": {"view_ids": view_ids, "gaps_s": gaps, "pixel_size": pixel_size,
                          "staging": options.get("staging") or "both"},
-              "system_temp": tempfile.gettempdir(), "exports": [], "exceptions": []}
+              "system_temp": tempfile.gettempdir(), "exports": [], "exceptions": [],
+              "environment_start": environment_snapshot(_environment_readers(doc))}
     watch = None
     if options.get("net_watch", os.name == "nt"):
         try:
@@ -398,6 +450,7 @@ def run_probe(inputs):
                 record["net_watch"]["stop_error"] = "{0}: {1}".format(type(ex).__name__, ex)
     annotate(record["exports"])
     record["verdict"] = verdict(record["exports"])
+    record["environment_end"] = environment_snapshot(_environment_readers(doc))
     if watch is not None and os.path.isfile(watch[1]):
         with open(watch[1], encoding="utf-8-sig", errors="replace") as handle:
             entries, heartbeats = parse_net_watch(handle)
