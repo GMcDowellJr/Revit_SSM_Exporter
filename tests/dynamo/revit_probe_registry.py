@@ -19,6 +19,15 @@ PROBE_MODULES = {
     "stage_a_anno_pass_variants": "tests.dynamo.probe_stage_a_anno_pass_variants",
 }
 
+# Standalone Dynamo-node probes: pasted into a Python node, IN[] in, OUT the
+# record's path. They take several views per run, so they do NOT fit the
+# per-view ``invoke(view, settings, output_directory)`` adapter and are never
+# in build_registry(). Listed so the probe and its analyzer can be found by
+# id; tests/dynamo/README.md documents each.
+STANDALONE_PROBES = {
+    "export_setofviews": "tests.dynamo.probe_export_setofviews",
+}
+
 
 def _adapter(module_name):
     def invoke(view, settings, output_directory):
