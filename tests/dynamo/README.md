@@ -90,6 +90,19 @@ unchanged. See [`PROBE_EXPORT_CAP.md`](PROBE_EXPORT_CAP.md).
 
 Both are standalone (not in `revit_probe_registry.py`); `OUT` is the JSON path.
 
+## SetOfViews batching probe (diagnostic, standalone)
+
+`probe_export_setofviews.py` measures, model pass only, what exporting N views
+per `ExportImage` call would change: commit time against N (one transaction
+painting N views), one N-view call against N single-view calls of the same
+painted views (file count, file-to-view mapping, byte and pixel identity), and,
+only on a day the ~21 s stall is present, whether the stall is paid once per
+call or on its clock. It detects the stall regime itself at both ends. Every
+transaction is rolled back; it never saves. Listed under `STANDALONE_PROBES` in
+`revit_probe_registry.py`; `OUT` is the JSON path.
+`tools/analyze_export_setofviews.py` reads the record and the TIFFs. See
+[`PROBE_EXPORT_SETOFVIEWS.md`](PROBE_EXPORT_SETOFVIEWS.md).
+
 ## Usage
 
 1. **Open Dynamo** in Revit with your test model loaded
